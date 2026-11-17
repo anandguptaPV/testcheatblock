@@ -1,0 +1,10 @@
+# Build output
+build/
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# Editor / OS
+.vscode/
+.DS_Store

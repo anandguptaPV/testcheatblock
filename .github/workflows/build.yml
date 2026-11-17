@@ -1,0 +1,120 @@
+# Builds CheatBlock for Windows and macOS on every push and pull request.
+# Each job uploads its binary (plus cheatblock.ini) as a downloadable artifact.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: Dry run
+        shell: cmd
+        run: build\cheatblock.exe --dry-run
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cheatblock-windows
+          path: |
+            build/cheatblock.exe
+            build/cheatblock.ini
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: sh build.sh
+
+      - name: Check universal binary
+        run: lipo -info build/cheatblock
+
+      - name: Dry run
+        run: ./build/cheatblock --dry-run
+
+      # Real enforcement test (runners have passwordless sudo): blocks
+      # example.com with pf and closes a test process, then checks that
+      # stopping CheatBlock lifts the block and leaves no pf rules behind.
+      - name: Smoke test
+        run: |
+          set -u
+          cat > /tmp/smoke.ini <<'EOF'
+          [settings]
+          mode = blocklist
+          refresh_seconds = 0
+          kill_interval_ms = 200
+          [block_hosts]
+          example.com
+          [kill_apps]
+          cbtestproc
+          EOF
+
+          echo "--- before: example.com must be reachable"
+          curl -sS -m 15 -o /dev/null https://example.com
+
+          # Test process, reparented to launchd so it doesn't linger as our zombie.
+          cp /bin/sleep /tmp/cbtestproc
+          sh -c '/tmp/cbtestproc 300 >/dev/null 2>&1 & echo $! > /tmp/cbtest.pid'
+          TESTPID=$(cat /tmp/cbtest.pid)
+
+          rm -f /tmp/cbin && mkfifo /tmp/cbin
+          sudo ./build/cheatblock /tmp/smoke.ini < /tmp/cbin > /tmp/cb.log 2>&1 &
+          CB=$!
+          exec 3>/tmp/cbin      # hold stdin open; writing a newline = pressing Enter
+          sleep 8
+          echo "--- CheatBlock log while running"
+          cat /tmp/cb.log
+          echo "--- pf anchor while running"
+          sudo pfctl -a com.apple/cheatblock -s rules
+          sudo pfctl -a com.apple/cheatblock -t cb_hosts -T show
+
+          FAIL=0
+          if curl -sS -m 15 -o /dev/null https://example.com; then
+            echo "FAIL: example.com reachable while blocked"; FAIL=1
+          else
+            echo "ok: example.com blocked"
+          fi
+          if kill -0 "$TESTPID" 2>/dev/null; then
+            echo "FAIL: cbtestproc was not closed"; FAIL=1
+          else
+            echo "ok: cbtestproc closed"
+          fi
+
+          echo >&3              # press Enter
+          exec 3>&-
+          wait "$CB" || { echo "FAIL: CheatBlock exited with an error"; FAIL=1; }
+          echo "--- CheatBlock log after stop"
+          cat /tmp/cb.log
+
+          if [ -n "$(sudo pfctl -a com.apple/cheatblock -s rules 2>/dev/null | grep -v ALTQ)" ]; then
+            echo "FAIL: pf rules left behind"; FAIL=1
+          else
+            echo "ok: pf anchor empty"
+          fi
+          if curl -sS -m 15 -o /dev/null https://example.com; then
+            echo "ok: example.com reachable again"
+          else
+            echo "FAIL: example.com still blocked after stop"; FAIL=1
+          fi
+          exit $FAIL
+
+      - name: Clean up pf on failure
+        if: failure()
+        run: sudo ./build/cheatblock --cleanup || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cheatblock-macos
+          path: |
+            build/cheatblock
+            build/cheatblock.ini
