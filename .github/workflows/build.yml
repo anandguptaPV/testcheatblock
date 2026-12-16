@@ -116,19 +116,27 @@ jobs:
         run: |
           set -u
           EVENTS=/tmp/session-events.txt; rm -f "$EVENTS"; touch "$EVENTS"
-          python3 .github/ci/fake_session_server.py 8000 4 "$EVENTS" 2>/tmp/fake-server.log &
+          # Port 8001, not the built-in default 8000: the session can only work
+          # if postinstall took the server from the download URL, as it will
+          # for a real student.
+          python3 .github/ci/fake_session_server.py 8001 4 "$EVENTS" 2>/tmp/fake-server.log &
           SERVER=$!
           sleep 2
 
           TOKEN=CItest0123456789abcdefghijklmnopqrstuv
           PKG="/tmp/cheatblock_${TOKEN}.pkg"
           cp build/cheatblock.pkg "$PKG"
+          # What a browser records on a download ("Where from").
+          printf '["http://127.0.0.1:8001/cheatblock/sessions/%s/agent","http://127.0.0.1:8001/"]' "$TOKEN" > /tmp/wf.json
+          plutil -convert binary1 -o /tmp/wf.bplist /tmp/wf.json
+          xattr -wx com.apple.metadata:kMDItemWhereFroms "$(xxd -p /tmp/wf.bplist | tr -d '\n')" "$PKG"
           sudo installer -pkg "$PKG" -target /
 
           FAIL=0
           check() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; FAIL=1; fi; }
           sleep 10
           echo "--- events while running"; cat "$EVENTS"
+          check "server taken from the download URL" "grep -q 'server http://127.0.0.1:8001' /tmp/cheatblock-session.log"
           check "agent reported launched" "grep -q '^launched | os=macos' $EVENTS"
           check "agent reported active" "grep -q '^active' $EVENTS"
           check "launchd job running" "sudo launchctl print system/com.cheatblock.session >/dev/null 2>&1"

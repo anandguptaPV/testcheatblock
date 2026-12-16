@@ -18,8 +18,30 @@ if [ -z "$TOKEN" ]; then
     exit 0  # nothing to start; the binary is harmless on its own
 fi
 
-# XML-escape the package path for the plist.
-PKG_XML=$(printf '%s' "$PKG" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+# Which server to report to: macOS records the download URL on the file
+# ("Where from", kMDItemWhereFroms). If it is this session's agent download
+# (.../cheatblock/sessions/<token>/agent), use that server, so one generic
+# .pkg works with any server. Otherwise the binary's built-in default applies.
+SERVER=""
+WF=$(mktemp /tmp/cheatblock-wherefrom.XXXXXX)
+if /usr/bin/xattr -px com.apple.metadata:kMDItemWhereFroms "$PKG" 2>/dev/null | /usr/bin/xxd -r -p > "$WF" && [ -s "$WF" ]; then
+    URL=$(/usr/bin/plutil -extract 0 raw -o - "$WF" 2>/dev/null)
+    if [ -z "$URL" ]; then  # macOS before 12 has no "raw": go through JSON
+        URL=$(/usr/bin/plutil -convert json -o - "$WF" 2>/dev/null | tr -d '\\' | sed -nE 's/^\["([^"]*)".*/\1/p')
+    fi
+    case "$URL" in
+        http://*/cheatblock/sessions/"$TOKEN"/agent*|https://*/cheatblock/sessions/"$TOKEN"/agent*)
+            SERVER=$(printf '%s' "$URL" | sed -nE 's#^(https?://[^/]+)/.*#\1#p') ;;
+    esac
+fi
+rm -f "$WF"
+echo "CheatBlock: token $TOKEN, server ${SERVER:-built-in default}" >> "$LOG"
+
+# XML-escape values for the plist.
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+PKG_XML=$(xml "$PKG")
+SERVER_ARGS=""
+[ -n "$SERVER" ] && SERVER_ARGS="<string>--server</string><string>$(xml "$SERVER")</string>"
 
 # A session still running from an earlier download is replaced.
 /bin/launchctl bootout "system/$LABEL" 2>/dev/null
@@ -35,6 +57,7 @@ cat > "$PLIST" <<EOF
         <string>$BIN</string>
         <string>--session</string><string>$TOKEN</string>
         <string>--pkg</string><string>$PKG_XML</string>
+        $SERVER_ARGS
     </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><false/>
