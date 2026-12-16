@@ -2,6 +2,7 @@
 //
 //   sudo ./cheatblock [--dry-run] [path/to/cheatblock.ini]
 //   sudo ./cheatblock --cleanup
+//   cheatblock --session <token> [--server <url>] [--pkg <path>]   (session mode, see session.h)
 //
 // Web filtering (pf, see pf_blocker.h):
 //   allowlist  every website / app is cut off except the hosts listed
@@ -15,14 +16,9 @@
 // terminal, kill, and (through a watchdog process) kill -9 or a crash.
 // Requires root, except for --dry-run.
 
-#include <errno.h>
 #include <locale.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <string>
@@ -30,27 +26,12 @@
 #include "../config.h"
 #include "../log.h"
 #include "app_killer.h"
+#include "enforce.h"
+#include "http.h"
 #include "pf_blocker.h"
+#include "session.h"
 
 namespace {
-
-volatile sig_atomic_t g_stop = 0;
-
-void OnSignal(int) { g_stop = 1; }
-
-void InstallSignalHandlers() {
-    struct sigaction sa = {};
-    sa.sa_handler = OnSignal;  // no SA_RESTART: poll() returns EINTR at once
-    sigemptyset(&sa.sa_mask);
-    for (int s : { SIGINT, SIGTERM, SIGHUP, SIGQUIT }) sigaction(s, &sa, nullptr);
-    signal(SIGPIPE, SIG_IGN);
-}
-
-uint64_t NowMs() {
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
-}
 
 const std::vector<std::wstring>* ActiveHosts(const Config& cfg) {
     switch (cfg.webMode) {
@@ -117,25 +98,10 @@ void PrintUsage() {
             L"       sudo ./cheatblock --cleanup\n"
             L"  --dry-run   validate the config and show what would be blocked\n"
             L"  --cleanup   remove rules left behind if CheatBlock was force-killed\n"
-            L"  config.ini  defaults to cheatblock.ini next to the binary\n");
-}
-
-// Waits up to timeoutMs for a signal or Enter. Returns true when it is time to stop.
-bool WaitForStop(int timeoutMs, bool& watchStdin) {
-    pollfd fd = { STDIN_FILENO, POLLIN, 0 };
-    int r = poll(&fd, watchStdin ? 1 : 0, timeoutMs);
-    if (g_stop) return true;
-    if (r > 0 && (fd.revents & (POLLIN | POLLHUP))) {
-        char buf[256];
-        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-        if (n <= 0) {
-            watchStdin = false;  // EOF / not interactive: only signals stop us
-        } else {
-            for (ssize_t i = 0; i < n; ++i)
-                if (buf[i] == '\n') return true;
-        }
-    }
-    return false;
+            L"  config.ini  defaults to cheatblock.ini next to the binary\n"
+            L"  --session   run an exam session from the server (started by the .pkg installer)\n"
+            L"  --server    session server, default %s\n",
+            DefaultServerUrl().c_str());
 }
 
 }  // namespace
@@ -146,21 +112,37 @@ int main(int argc, char** argv) {
 
     bool dryRun = false, cleanup = false;
     std::wstring path;
+    std::string token, server, pkg;
     for (int i = 1; i < argc; ++i) {
-        std::wstring a = FromUtf8(argv[i]);
-        if (a == L"--dry-run" || a == L"-n") {
+        std::string a = argv[i];
+        if (a == "--dry-run" || a == "-n") {
             dryRun = true;
-        } else if (a == L"--cleanup") {
+        } else if (a == "--cleanup") {
             cleanup = true;
-        } else if (a == L"--help" || a == L"-h") {
+        } else if (a == "--session" && i + 1 < argc) {
+            token = argv[++i];
+        } else if (a == "--server" && i + 1 < argc) {
+            server = argv[++i];
+        } else if (a == "--pkg" && i + 1 < argc) {
+            pkg = argv[++i];
+        } else if (a == "--help" || a == "-h") {
             PrintUsage();
             return 0;
-        } else if (path.empty() && !a.empty() && a[0] != L'-') {
-            path = a;
+        } else if (path.empty() && !a.empty() && a[0] != '-') {
+            path = FromUtf8(a);
         } else {
             PrintUsage();
             return 1;
         }
+    }
+
+    if (!token.empty()) {
+        HttpInit();
+        SessionArgs s;
+        s.token = token;
+        s.server = server.empty() ? DefaultServerUrl() : server;
+        s.pkgPath = pkg;
+        return RunSession(s);
     }
 
     if (cleanup) {
@@ -192,52 +174,12 @@ int main(int argc, char** argv) {
     }
 
     InstallSignalHandlers();
-
-    PfBlocker net;
-    const auto* hosts = ActiveHosts(cfg);
-    bool permit = (cfg.webMode == WebMode::Allowlist);
-
-    if (hosts) {
-        if (!net.Open(err) || !net.Install(cfg, err)) {
-            Log(L"ERROR: could not install network filters: %ls", err.c_str());
-            net.Close();
-            return 1;
-        }
-        Log(L"Resolving %zu host(s)...", hosts->size());
-        int n = net.SyncHosts(*hosts, permit);
-        if (n < 0 || (permit && n == 0 && cfg.allowRanges.empty())) {
-            // Never leave the machine locked down with nothing reachable.
-            Log(L"ERROR: %ls - lifting all filters.",
-                n < 0 ? L"filter installation failed" : L"none of the allowed hosts resolved");
-            net.Close();
-            return 1;
-        }
-    } else if (!cfg.blockAppPaths.empty()) {
-        Log(L"WARNING: [block_apps_network] is not supported on macOS - %zu app(s) keep their "
-            L"network access (list them in [kill_apps] to close them instead)",
-            cfg.blockAppPaths.size());
+    EnforceHooks hooks;  // Enter / Ctrl+C stop it
+    StopCause cause;
+    if (!Enforce(cfg, hooks, cause, err)) {
+        Log(L"ERROR: could not install network filters: %ls", err.c_str());
+        return 1;
     }
-
-    AppKiller killer(cfg.killApps);
-    if (!killer.Empty()) killer.Sweep();
-
-    Log(L"CheatBlock ACTIVE (%zu pf rule(s), %zu host address(es)). Press ENTER or Ctrl+C to stop.",
-        net.RuleCount(), net.AddressCount());
-
-    const int tickMs = killer.Empty() ? 1000 : cfg.killIntervalMs;
-    uint64_t nextRefresh = NowMs() + cfg.refreshSeconds * 1000ULL;
-    bool watchStdin = true;
-
-    while (!WaitForStop(tickMs, watchStdin)) {
-        if (!killer.Empty()) killer.Sweep();
-        if (hosts && cfg.refreshSeconds > 0 && NowMs() >= nextRefresh) {
-            if (net.SyncHosts(*hosts, permit) > 0)
-                Log(L"Picked up new addresses (%zu total).", net.AddressCount());
-            nextRefresh = NowMs() + cfg.refreshSeconds * 1000ULL;
-        }
-    }
-
-    net.Close();  // empties the pf anchor and releases our pf reference
-    Log(L"CheatBlock stopped. All blocks lifted.");
+    Log(L"CheatBlock stopped.");
     return 0;
 }

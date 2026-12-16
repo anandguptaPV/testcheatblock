@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs as root at the end of installing cheatblock_<token>.pkg (see
+# src/mac/session.h). $1 is the full path of the .pkg the student opened; its
+# file name carries the session token. Starts the session as a launchd job so
+# it keeps running after the installer closes. The job removes itself (and
+# this .pkg) when the session ends.
+
+PKG="$1"
+BIN="/Library/Application Support/CheatBlock/cheatblock"
+LABEL="com.cheatblock.session"
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
+LOG="/tmp/cheatblock-session.log"
+
+NAME=$(basename "$PKG")
+TOKEN=$(printf '%s' "$NAME" | sed -nE 's/^cheatblock_([A-Za-z0-9]{32,64}).*/\1/p')
+if [ -z "$TOKEN" ]; then
+    echo "CheatBlock: no session token in '$NAME' - download the installer from the exam page." >> "$LOG"
+    exit 0  # nothing to start; the binary is harmless on its own
+fi
+
+# XML-escape the package path for the plist.
+PKG_XML=$(printf '%s' "$PKG" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+
+# A session still running from an earlier download is replaced.
+/bin/launchctl bootout "system/$LABEL" 2>/dev/null
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$BIN</string>
+        <string>--session</string><string>$TOKEN</string>
+        <string>--pkg</string><string>$PKG_XML</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><false/>
+    <key>AbandonProcessGroup</key><true/>
+    <key>StandardOutPath</key><string>$LOG</string>
+    <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+chown root:wheel "$PLIST"
+chmod 644 "$PLIST"
+
+/bin/launchctl bootstrap system "$PLIST"
+exit 0

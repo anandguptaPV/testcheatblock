@@ -108,6 +108,48 @@ jobs:
           fi
           exit $FAIL
 
+      # Full Mac session flow, as a student would run it: the macOS installer
+      # opens cheatblock_<token>.pkg, postinstall starts the launchd job, the
+      # agent reports to the (fake) server, blocks example.com, stops when told
+      # and removes every trace of itself.
+      - name: Session test (installer -> launchd -> server)
+        run: |
+          set -u
+          EVENTS=/tmp/session-events.txt; rm -f "$EVENTS"; touch "$EVENTS"
+          python3 .github/ci/fake_session_server.py 8000 4 "$EVENTS" 2>/tmp/fake-server.log &
+          SERVER=$!
+          sleep 2
+
+          TOKEN=CItest0123456789abcdefghijklmnopqrstuv
+          PKG="/tmp/cheatblock_${TOKEN}.pkg"
+          cp build/cheatblock.pkg "$PKG"
+          sudo installer -pkg "$PKG" -target /
+
+          FAIL=0
+          check() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; FAIL=1; fi; }
+          sleep 10
+          echo "--- events while running"; cat "$EVENTS"
+          check "agent reported launched" "grep -q '^launched | os=macos' $EVENTS"
+          check "agent reported active" "grep -q '^active' $EVENTS"
+          check "launchd job running" "sudo launchctl print system/com.cheatblock.session >/dev/null 2>&1"
+          check "example.com blocked" "! curl -sS -m 10 -o /dev/null https://example.com"
+
+          # The fake server answers "stop" after 4 heartbeats (~20 s).
+          for i in $(seq 1 30); do grep -q '^stopped' "$EVENTS" && break; sleep 2; done
+          sleep 4
+          echo "--- events after stop"; cat "$EVENTS"
+          echo "--- agent log"; cat /tmp/cheatblock-session.log || true
+          check "agent reported stopped" "grep -q '^stopped' $EVENTS"
+          check "example.com reachable again" "curl -sS -m 15 -o /dev/null https://example.com"
+          check "pf anchor empty" "[ -z \"\$(sudo pfctl -a com.apple/cheatblock -s rules 2>/dev/null | grep -v ALTQ)\" ]"
+          check "binary removed" "[ ! -e '/Library/Application Support/CheatBlock/cheatblock' ]"
+          check "launchd plist removed" "[ ! -e /Library/LaunchDaemons/com.cheatblock.session.plist ]"
+          check "launchd job unloaded" "! sudo launchctl print system/com.cheatblock.session >/dev/null 2>&1"
+          check "installer receipt removed" "! pkgutil --pkgs | grep -q com.cheatblock.session"
+          check "downloaded .pkg removed" "[ ! -e '$PKG' ]"
+          kill $SERVER
+          exit $FAIL
+
       - name: Clean up pf on failure
         if: failure()
         run: sudo ./build/cheatblock --cleanup || true
@@ -117,4 +159,5 @@ jobs:
           name: cheatblock-macos
           path: |
             build/cheatblock
+            build/cheatblock.pkg
             build/cheatblock.ini

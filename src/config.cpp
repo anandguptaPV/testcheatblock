@@ -300,13 +300,10 @@ const wchar_t* WebModeName(WebMode mode) {
     }
 }
 
-bool LoadConfig(const std::wstring& path, Config& cfg, std::wstring& error) {
-    std::vector<std::wstring> lines;
-    if (!ReadLines(path, lines)) {
-        error = L"cannot open " + path;
-        return false;
-    }
+namespace {
 
+bool ParseLines(const std::vector<std::wstring>& lines, const std::wstring& path, Config& cfg,
+                std::wstring& error) {
     std::wstring section;
     int lineNo = 0;
     bool ok = true;
@@ -380,4 +377,28 @@ bool LoadConfig(const std::wstring& path, Config& cfg, std::wstring& error) {
         ok = false;
     }
     return ok;
+}
+
+}  // namespace
+
+bool LoadConfig(const std::wstring& path, Config& cfg, std::wstring& error) {
+    std::vector<std::wstring> lines;
+    if (!ReadLines(path, lines)) {
+        error = L"cannot open " + path;
+        return false;
+    }
+    return ParseLines(lines, path, cfg, error);
+}
+
+bool LoadConfigFromText(const std::wstring& text, const std::wstring& sourceName, Config& cfg,
+                        std::wstring& error) {
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t nl = text.find(L'\n', start);
+        if (nl == std::wstring::npos) nl = text.size();
+        lines.push_back(text.substr(start, nl - start));
+        start = nl + 1;
+    }
+    return ParseLines(lines, sourceName, cfg, error);
 }

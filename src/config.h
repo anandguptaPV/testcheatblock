@@ -54,4 +54,9 @@ std::wstring FromUtf8(const std::string& s);
 
 bool LoadConfig(const std::wstring& path, Config& cfg, std::wstring& error);
 
+// Same, for config text that did not come from a file (e.g. downloaded from
+// the session server). sourceName is used in error messages.
+bool LoadConfigFromText(const std::wstring& text, const std::wstring& sourceName, Config& cfg,
+                        std::wstring& error);
+
 const wchar_t* WebModeName(WebMode mode);
